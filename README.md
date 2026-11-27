@@ -35,21 +35,23 @@ granularity.
   call count and the share of the step cost it accounts for.
 - **Duration popover**: total run time split into model / tool / wait-for-user /
   ask-wait / other, plus TTFT and TPS.
-- **Per-step detail (0.5.0, revised in 0.5.3)**: two lines per step, including
-  pure-thinking steps with no tool call — `第1步（0.0186 元，81.02%）` and a
-  separate `读取 ×1、pwsh ×1` line (multiple tools wrap at the separators, never
+- **Per-step detail (0.5.0, revised in 0.5.4)**: one line per step, including
+  pure-thinking steps with no tool call — `第1步（0.0186 元，81.02%）：读取 ×1`.
+  A step with exactly one tool keeps it on the head line; two or more tools move
+  to their own `读取 ×1、pwsh ×1` line (wrapping only at the separators, never
   mid-tool). The hit rate always keeps two decimals, trailing zeros included
-  (99.90% / 100.00%). The step digits sit in a fixed-width, right-aligned span,
-  so `第1步` and `第10步` align on both the digits and the parenthesis without
-  leading padding. The four token buckets (uncached / cache
-  read / cache write / output) live **only in the raw-data block**.
-- **Context cache (estimated, 0.5.0, revised in 0.5.3)**: `previous prompt −
-  this step's cache read` is the part of the old conversation that lost its
-  cache and was billed as uncached; multiplied by (uncached price − cache-read
-  price) it becomes the **extra money** that miss cost. The block only appears
-  when something actually expired; steps where the prompt shrank (context
-  compaction) are tagged `上下文压缩` and skipped, so the estimate can no longer
-  exceed the turn's total cost. The first step's uncached input is the context
+  (99.90% / 100.00%). The step digits sit centred in a fixed-width slot, so
+  `第` / `步` align vertically, two-digit numbers fill it exactly and one-digit
+  numbers no longer leave a whole blank cell. The four token buckets (uncached /
+  cache read / cache write / output) live **only in the raw-data block**.
+- **Context cache (estimated, 0.5.0, revised in 0.5.4)**: `min(previous prompt,
+  this step prompt) − this step's cache read` is the part of the old conversation
+  that was re-billed uncached; multiplied by (uncached price − cache-read price)
+  it becomes the **extra money** that miss cost. The block only appears when
+  something actually expired; steps where the prompt shrank (context compaction)
+  still count, but only for what was actually re-sent, and are tagged
+  `上下文压缩`, so the estimate stays below the turn's own spend. The first
+  step's uncached input is the context
   baseline, and on the very first turn it also reports what a full cache hit
   would have saved.
 - **Raw data (0.5.0 / 0.5.2)**: an unobtrusive `原始数据` button at the bottom of
