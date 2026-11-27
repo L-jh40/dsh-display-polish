@@ -35,16 +35,21 @@ granularity.
   call count and the share of the step cost it accounts for.
 - **Duration popover**: total run time split into model / tool / wait-for-user /
   ask-wait / other, plus TTFT and TPS.
-- **Per-step detail (0.5.0)**: one line per step, including pure-thinking steps
-  with no tool call — `第1步（0.0186 元，0.0%）：读取 ×1、pwsh ×1` — cost and
-  cache-hit rate only. The step number sits in its own left-aligned column whose
-  width follows the widest number (up to three digits), so `第9步` / `第10步` line
-  up while `第1步` starts flush left. The four token buckets (uncached / cache
+- **Per-step detail (0.5.0, revised in 0.5.3)**: two lines per step, including
+  pure-thinking steps with no tool call — `第1步（0.0186 元，81.02%）` and a
+  separate `读取 ×1、pwsh ×1` line (multiple tools wrap at the separators, never
+  mid-tool). The hit rate always keeps two decimals, trailing zeros included
+  (99.90% / 100.00%). The step digits sit in a fixed-width, right-aligned span,
+  so `第1步` and `第10步` align on both the digits and the parenthesis without
+  leading padding. The four token buckets (uncached / cache
   read / cache write / output) live **only in the raw-data block**.
-- **Context cache (estimated, 0.5.0)**: `previous prompt − this step's cache read`
-  is the part of the old conversation that lost its cache and was billed as
-  uncached; multiplied by (uncached price − cache-read price) it becomes the
-  **extra money** that miss cost. The first step's uncached input is the context
+- **Context cache (estimated, 0.5.0, revised in 0.5.3)**: `previous prompt −
+  this step's cache read` is the part of the old conversation that lost its
+  cache and was billed as uncached; multiplied by (uncached price − cache-read
+  price) it becomes the **extra money** that miss cost. The block only appears
+  when something actually expired; steps where the prompt shrank (context
+  compaction) are tagged `上下文压缩` and skipped, so the estimate can no longer
+  exceed the turn's total cost. The first step's uncached input is the context
   baseline, and on the very first turn it also reports what a full cache hit
   would have saved.
 - **Raw data (0.5.0 / 0.5.2)**: an unobtrusive `原始数据` button at the bottom of
@@ -56,10 +61,11 @@ granularity.
   statistics popover** footer, not in the per-turn popover (which can hold
   hundreds of steps). In Chinese the popover says `第1步` rather than `step 1`,
   and tool names use DSH's own translations (grep → 搜索文件内容, present →
-  展示文件) while command-style tools such as `pwsh` keep their wire name.
-- Panel placement matches the official stat dialog: anchored just above the
-  trigger pill with a fixed height, so a long tool chain scrolls inside the
-  panel instead of resizing it.
+  交付文件) while command-style tools such as `pwsh` keep their wire name.
+- **Panel material**: the official DSH menu surface (surface token + 40px
+  backdrop blur + prominent elevation), anchored just above the trigger pill,
+  340px wide, fixed height, scrolling inside — dark theme lands on the familiar
+  near-`#232324` surface.
 
 ## Requirements
 
