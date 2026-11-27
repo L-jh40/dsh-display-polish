@@ -226,10 +226,12 @@ const hostTurn = {
       uncachedInputTokens: 5424, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 120 },
     { step: 2, tools: [{ name: 'run_code', count: 1 }], subTools: [{ name: 'pwsh', count: 1 }], cost: 0.0161,
       uncachedInputTokens: 300, cacheReadTokens: 9000, cacheWriteTokens: 0, outputTokens: 80 },
-    // 纯思考步（这一步没有工具调用）：按步明细里也必须出现，并带 4 个 token 桶。
-    // 它的 cacheRead(2000) < 上一步 prompt(9300) → 旧对话缓存失效 7300 tok。
+    // 纯思考步（没有工具调用）：prompt 与上一步持平(9300)，但 cacheRead 只有 5000 → 旧对话缓存失效 4300 tok。
     { step: 3, tools: [], cost: 0.01,
-      uncachedInputTokens: 1000, cacheReadTokens: 2000, cacheWriteTokens: 0, outputTokens: 60 },
+      uncachedInputTokens: 4300, cacheReadTokens: 5000, cacheWriteTokens: 0, outputTokens: 120 },
+    // 上下文压缩：prompt 骤降到 2000 → 不算缓存失效，只在行尾打「上下文压缩」标记。
+    { step: 4, tools: [{ name: 'present', count: 1 }], cost: 0.002,
+      uncachedInputTokens: 1800, cacheReadTokens: 200, cacheWriteTokens: 0, outputTokens: 40 },
   ],
 }
 globalThis.fetch = async (url) => {
@@ -284,29 +286,32 @@ check('每轮缓存命中两位小数（99.94%）', usageText.includes('缓存�
 check('分桶带元金额与 token', usageText.includes('未缓存输入（0.0145 元）5,424 tok') && usageText.includes('缓存输入（0.1777 元）8,883,840 tok') && usageText.includes('输出（0.0054 元）7,234 tok'))
 check('输出行不再内联「其中推理」', !usageText.includes('其中推理'))
 check('推理单独一行（" -" 前缀 + 按占比折算金额）', usageText.includes('-推理输出（0.0016 元） 2,116 tok'))
-check('工具调用金额与明细', usageText.includes('工具调用所在步花费（0.0317 元）') && usageText.includes('运行代码 ×2 → 0.0317 元'))
+check('工具调用金额与明细', usageText.includes('工具调用所在步花费（0.0337 元）') && usageText.includes('运行代码 ×2 → 0.0317 元'))
+check('present 按官方叫法显示为「交付文件」', usageText.includes('交付文件 ×1 → 0.0020 元'))
 check('子工具按层级显示（工具下面的 pwsh / 读取）', usageText.includes('pwsh ×3 → 0.0265 元') && usageText.includes('读取 ×1 → 0.0052 元'))
 check('每步子工具也按层级显示', usageText.includes('-pwsh ×2') && usageText.includes('-读取 ×1'))
-/* ---- 1.1 按步：每步只留「金额 + 缓存命中率」，4 个桶只进原始数据 ---- */
+/* ---- 1.1 按步：每步只留「金额 + 缓存命中率」（两位小数，末位 0 也写），4 个桶只进原始数据 ---- */
 check('按步明细每步都出现（含没有工具调用的纯思考步）', usageText.includes('第1步') && usageText.includes('第2步') && usageText.includes('第3步'))
-check('步头格式：第1步（0.0156 元，0.0%）', usageText.includes('第1步（0.0156 元，0.0%）'))
-check('步头缓存命中率按本步 prompt 算（第2步 96.8%）', usageText.includes('第2步（0.0161 元，96.8%）'))
+check('步头格式：第1步（0.0156 元，0.00%）', usageText.includes('第1步（0.0156 元，0.00%）'))
+check('步头缓存命中率按本步 prompt 算、两位小数（第2步 96.77%）', usageText.includes('第2步（0.0161 元，96.77%）'))
 check('4 个 token 桶不再写进按步行（只在原始数据里）', !usageText.includes('未缓存 5,424') && !usageText.includes('缓存读 9,000'))
 const stepsEl = slot.querySelector('[data-turn-steps] .SSPv_steps')
 const stepNos = stepsEl === null ? [] : [...stepsEl.children].filter((el) => el.classList.contains('SSPv_stepNo'))
-check('步号单独成列、顶格左对齐（列宽按最宽步号撑开 → 括号对齐）', stepNos.length === 3 && stepNos[0].textContent === '第1步' && cssText.includes('.SSPv_steps{grid-template-columns:max-content minmax(0,1fr)') && cssText.includes('.SSPv_stepNo{color:var(--dsw-alias-label-secondary);text-align:left'))
+check('步号一列、数字定宽右对齐（第1步与第10步括号对齐）', stepNos.length === 4 && stepNos[0].textContent === '第1步' && stepNos[0].querySelector('.SSPv_stepDigits')?.style.width === '1ch' && cssText.includes('.SSPv_stepDigits{text-align:right'))
+check('工具单独一行（不跟金额挤在一起）', usageText.includes('第1步（0.0156 元，0.00%）读取 ×1') || usageText.includes('运行代码 ×1'))
 /* ---- 1.2 上下文里未命中缓存的旧对话 + 额外金额 ---- */
 check('上下文缓存（估算）区块出现', usageText.includes('上下文缓存（估算）') && usageText.includes('旧对话缓存失效'))
 check('首步未缓存输入当上下文基准，并给出「比命中多付」', usageText.includes('首步未缓存输入（基准）') && usageText.includes('5,424 tok（比全部命中缓存多付 0.0144 元）'))
-check('旧对话缓存失效 = 上一步 prompt − 本步缓存读（7,300 tok → 0.0194 元）', usageText.includes('7,300 tok（额外 0.0194 元）'))
+check('旧对话缓存失效 = 上一步 prompt − 本步缓存读（4,300 tok → 0.0114 元）', usageText.includes('4,300 tok（额外 0.0114 元）'))
+check('上下文压缩的步不算缓存失效，并打上「上下文压缩」标记', usageText.includes('上下文压缩') && !usageText.includes('11,824 tok') && usageText.includes('第4步（0.0020 元，10.00%）'))
 /* ---- 原始数据：整理过的按步 token 桶（不是 JSON / 代码块） ---- */
 const rawToggle = usageBox.querySelector('[data-raw-toggle]')
 check('弹层底部有「原始数据」按钮', rawToggle !== null && rawToggle.textContent.includes('原始数据'))
 await click(rawToggle)
 const rawBlock = usageBox.querySelector('[data-turn-raw]')
 check('原始数据是整理过的按步令牌清单，不是 JSON', rawBlock !== null && !rawBlock.textContent.includes('uncachedInputTokens') && rawBlock.textContent.includes('未缓存 5,424 · 缓存读 0 · 缓存写 0 · 输出 120'))
-check('原始数据每步一行，含没有工具调用的纯思考步', rawBlock !== null && rawBlock.textContent.includes('未缓存 300 · 缓存读 9,000 · 缓存写 0 · 输出 80') && rawBlock.textContent.includes('未缓存 1,000 · 缓存读 2,000 · 缓存写 0 · 输出 60'))
-check('原始数据的步号与面板行共用同一列（第1步…第3步）', rawBlock !== null && ['第1步', '第2步', '第3步'].every((k) => rawBlock.textContent.includes(k)))
+check('原始数据每步一行，含没有工具调用的纯思考步', rawBlock !== null && rawBlock.textContent.includes('未缓存 300 · 缓存读 9,000 · 缓存写 0 · 输出 80') && rawBlock.textContent.includes('未缓存 4,300 · 缓存读 5,000 · 缓存写 0 · 输出 120'))
+check('原始数据的步号与面板行共用同一列（第1步…第4步）', rawBlock !== null && ['第1步', '第2步', '第3步', '第4步'].every((k) => rawBlock.textContent.includes(k)))
 check('面板里每一步的 DOM 也带 data-step（可在 devtools 里定位）', slot.querySelector('[data-turn-steps] [data-step="1"]') !== null)
 await click(usageBox.querySelector('[data-raw-toggle]'))
 check('再点一次收起原始数据', usageBox.querySelector('[data-turn-raw]') === null)
@@ -316,7 +321,7 @@ const langGroup = pills.host.querySelector('[data-plugin-lang]')
 check('会话统计弹层底部有中/EN 语言开关，默认中文', langGroup !== null && langGroup.getAttribute('data-plugin-lang') === 'zh')
 await click(langGroup.querySelectorAll('button')[1])
 const enText = slot.querySelector('[data-turn-usage-details]')?.parentElement?.textContent ?? ''
-check('切到 EN：Step 1 (0.0156 CNY, 0.0%)', enText.includes('Step 1 (0.0156 CNY, 0.0%)') && !enText.includes('第1步'))
+check('切到 EN：Step 1 (0.0156 CNY, 0.00%)', enText.includes('Step 1 (0.0156 CNY, 0.00%)') && !enText.includes('第1步'))
 check('切到 EN 时工具名保持原名（不做中文翻译）', enText.includes('run_code ×1'))
 await click(pills.host.querySelector('[data-plugin-lang]').querySelectorAll('button')[0])
 const zhBack = slot.querySelector('[data-turn-usage-details]')?.parentElement?.textContent ?? ''
@@ -360,8 +365,8 @@ check('CSS 命中文件卡片总结（类名后缀匹配）', descriptions.lengt
 check('CSS 含排序规则（我的 pill 放到分支之后、时间戳之前）', cssText.includes("span.SSPv_root{order:1}") && cssText.includes("span[class$='_endInfo']{order:2}"))
 check('弹层水平位置回退为对齐触发 pill 自身', !cssText.includes('data-chat-flow-key') && cssText.includes('Math.min(Math.max(rect.left, PANEL_MARGIN), maxLeft)'))
 check('弹层用左下角锚定（不读面板自身宽高，只渲染一次）', cssText.includes('window.innerHeight - rect.top + PANEL_GAP') && cssText.includes('panel.style.bottom =') && !cssText.includes('panel.offsetHeight'))
-check('宽面板固定高度（工具条数不影响窗口高度）', cssText.includes('.SSPv_panelWide{min-width:min(360px,100vw - 24px);max-width:min(420px,100vw - 24px);height:min(60vh,480px)'))
-check('面板不透明、不做背景模糊（展开不再卡）', cssText.includes('background:var(--dsw-alias-bg-base,#fff);backdrop-filter:none') && !cssText.includes('backdrop-filter:var(--dsw-menu-backdrop-filter)'))
+check('宽面板固定高度（工具条数不影响窗口高度）', cssText.includes('.SSPv_panelWide{min-width:min(300px,100vw - 24px);max-width:min(340px,100vw - 24px);height:min(60vh,480px)'))
+check('面板用官方菜单材质（有质感），拿不到 token 时退回 #232324', cssText.includes('background:var(--dsw-specific-menu,#232324)') && cssText.includes('backdrop-filter:var(--dsw-menu-backdrop-filter') && cssText.includes('box-shadow:var(--dsw-elevation-prominent'))
 check('文件卡片总结取消截断（完整折行）', cssText.includes("span[class$='_description']{display:block;white-space:normal;overflow:visible;text-overflow:clip;-webkit-line-clamp:unset") && cssText.includes('data-presented-file]{height:auto;min-height:60px}'))
 
 console.log('\n--- 检查项 ---')
