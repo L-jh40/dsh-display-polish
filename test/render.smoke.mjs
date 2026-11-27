@@ -226,12 +226,15 @@ const hostTurn = {
       uncachedInputTokens: 5424, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 120 },
     { step: 2, tools: [{ name: 'run_code', count: 1 }], subTools: [{ name: 'pwsh', count: 1 }], cost: 0.0161,
       uncachedInputTokens: 300, cacheReadTokens: 9000, cacheWriteTokens: 0, outputTokens: 80 },
-    // 纯思考步（没有工具调用）：prompt 与上一步持平(9300)，但 cacheRead 只有 5000 → 旧对话缓存失效 4300 tok。
+    // 纯思考步（没有工具调用）：prompt 与上一步持平(9300)，但 cacheRead 只有 8300 → 旧对话缓存失效 1000 tok。
     { step: 3, tools: [], cost: 0.01,
-      uncachedInputTokens: 4300, cacheReadTokens: 5000, cacheWriteTokens: 0, outputTokens: 120 },
-    // 上下文压缩：prompt 骤降到 2000 → 不算缓存失效，只在行尾打「上下文压缩」标记。
+      uncachedInputTokens: 1000, cacheReadTokens: 8300, cacheWriteTokens: 0, outputTokens: 120 },
+    // 上下文压缩：prompt 骤降到 2000 → 打「上下文压缩」标记，但失效只按压缩后的实际输入算（2000−200=1800）。
     { step: 4, tools: [{ name: 'present', count: 1 }], cost: 0.002,
       uncachedInputTokens: 1800, cacheReadTokens: 200, cacheWriteTokens: 0, outputTokens: 40 },
+    // 两个工具：这时工具才另起一行（单工具的步是跟在步头后面的）。
+    { step: 5, tools: [{ name: 'read', count: 1 }, { name: 'grep', count: 1 }], cost: 0.003,
+      uncachedInputTokens: 300, cacheReadTokens: 2100, cacheWriteTokens: 0, outputTokens: 50 },
   ],
 }
 globalThis.fetch = async (url) => {
@@ -286,32 +289,33 @@ check('每轮缓存命中两位小数（99.94%）', usageText.includes('缓存�
 check('分桶带元金额与 token', usageText.includes('未缓存输入（0.0145 元）5,424 tok') && usageText.includes('缓存输入（0.1777 元）8,883,840 tok') && usageText.includes('输出（0.0054 元）7,234 tok'))
 check('输出行不再内联「其中推理」', !usageText.includes('其中推理'))
 check('推理单独一行（" -" 前缀 + 按占比折算金额）', usageText.includes('-推理输出（0.0016 元） 2,116 tok'))
-check('工具调用金额与明细', usageText.includes('工具调用所在步花费（0.0337 元）') && usageText.includes('运行代码 ×2 → 0.0317 元'))
+check('工具调用金额与明细', usageText.includes('工具调用所在步花费（0.0367 元）') && usageText.includes('运行代码 ×2 → 0.0317 元'))
 check('present 按官方叫法显示为「交付文件」', usageText.includes('交付文件 ×1 → 0.0020 元'))
 check('子工具按层级显示（工具下面的 pwsh / 读取）', usageText.includes('pwsh ×3 → 0.0265 元') && usageText.includes('读取 ×1 → 0.0052 元'))
 check('每步子工具也按层级显示', usageText.includes('-pwsh ×2') && usageText.includes('-读取 ×1'))
-/* ---- 1.1 按步：每步只留「金额 + 缓存命中率」（两位小数，末位 0 也写），4 个桶只进原始数据 ---- */
-check('按步明细每步都出现（含没有工具调用的纯思考步）', usageText.includes('第1步') && usageText.includes('第2步') && usageText.includes('第3步'))
-check('步头格式：第1步（0.0156 元，0.00%）', usageText.includes('第1步（0.0156 元，0.00%）'))
-check('步头缓存命中率按本步 prompt 算、两位小数（第2步 96.77%）', usageText.includes('第2步（0.0161 元，96.77%）'))
+/* ---- 1.1 按步：单工具跟在步头后，两个工具才换行 ---- */
+check('只有一个工具时跟步头同一行（第1步 …）：运行代码 ×1）', usageText.includes('第1步（0.0156 元，0.00%）：运行代码 ×1'))
+const twoToolRow = slot.querySelector('[data-turn-steps] .SSPv_stepTools')
+check('两个工具时才另起一行，并在「、」处分隔', twoToolRow !== null && twoToolRow.textContent.includes('读取 ×1、搜索文件内容 ×1'))
+check('按步明细每步都出现（含没有工具调用的纯思考步）', ['第1步', '第2步', '第3步', '第4步', '第5步'].every((k) => usageText.includes(k)))
+check('步头缓存命中率两位小数、末位 0 也写（第2步 96.77%）', usageText.includes('第2步（0.0161 元，96.77%）'))
 check('4 个 token 桶不再写进按步行（只在原始数据里）', !usageText.includes('未缓存 5,424') && !usageText.includes('缓存读 9,000'))
 const stepsEl = slot.querySelector('[data-turn-steps] .SSPv_steps')
 const stepNos = stepsEl === null ? [] : [...stepsEl.children].filter((el) => el.classList.contains('SSPv_stepNo'))
-check('步号一列、数字定宽右对齐（第1步与第10步括号对齐）', stepNos.length === 4 && stepNos[0].textContent === '第1步' && stepNos[0].querySelector('.SSPv_stepDigits')?.style.width === '1ch' && cssText.includes('.SSPv_stepDigits{text-align:right'))
-check('工具单独一行（不跟金额挤在一起）', usageText.includes('第1步（0.0156 元，0.00%）读取 ×1') || usageText.includes('运行代码 ×1'))
+check('步号数字居中在定宽槽里（第/步对齐，不额外垫整格空格）', stepNos.length === 5 && stepNos[0].textContent === '第1步' && stepNos[0].querySelector('.SSPv_stepDigits')?.style.width === '1ch' && cssText.includes('.SSPv_stepDigits{text-align:center'))
 /* ---- 1.2 上下文里未命中缓存的旧对话 + 额外金额 ---- */
 check('上下文缓存（估算）区块出现', usageText.includes('上下文缓存（估算）') && usageText.includes('旧对话缓存失效'))
 check('首步未缓存输入当上下文基准，并给出「比命中多付」', usageText.includes('首步未缓存输入（基准）') && usageText.includes('5,424 tok（比全部命中缓存多付 0.0144 元）'))
-check('旧对话缓存失效 = 上一步 prompt − 本步缓存读（4,300 tok → 0.0114 元）', usageText.includes('4,300 tok（额外 0.0114 元）'))
-check('上下文压缩的步不算缓存失效，并打上「上下文压缩」标记', usageText.includes('上下文压缩') && !usageText.includes('11,824 tok') && usageText.includes('第4步（0.0020 元，10.00%）'))
+check('失效 = min(上一步, 本步) − 本步缓存读，压缩步也计入（1,000 + 1,800 = 2,800 tok → 0.0074 元）', usageText.includes('2,800 tok（额外 0.0074 元）'))
+check('压缩步打「上下文压缩」标记，且失效不会超过本轮总额', usageText.includes('上下文压缩') && usageText.includes('第4步（0.0020 元，10.00%）'))
 /* ---- 原始数据：整理过的按步 token 桶（不是 JSON / 代码块） ---- */
 const rawToggle = usageBox.querySelector('[data-raw-toggle]')
 check('弹层底部有「原始数据」按钮', rawToggle !== null && rawToggle.textContent.includes('原始数据'))
 await click(rawToggle)
 const rawBlock = usageBox.querySelector('[data-turn-raw]')
 check('原始数据是整理过的按步令牌清单，不是 JSON', rawBlock !== null && !rawBlock.textContent.includes('uncachedInputTokens') && rawBlock.textContent.includes('未缓存 5,424 · 缓存读 0 · 缓存写 0 · 输出 120'))
-check('原始数据每步一行，含没有工具调用的纯思考步', rawBlock !== null && rawBlock.textContent.includes('未缓存 300 · 缓存读 9,000 · 缓存写 0 · 输出 80') && rawBlock.textContent.includes('未缓存 4,300 · 缓存读 5,000 · 缓存写 0 · 输出 120'))
-check('原始数据的步号与面板行共用同一列（第1步…第4步）', rawBlock !== null && ['第1步', '第2步', '第3步', '第4步'].every((k) => rawBlock.textContent.includes(k)))
+check('原始数据每步一行，含没有工具调用的纯思考步', rawBlock !== null && rawBlock.textContent.includes('未缓存 300 · 缓存读 9,000 · 缓存写 0 · 输出 80') && rawBlock.textContent.includes('未缓存 1,000 · 缓存读 8,300 · 缓存写 0 · 输出 120'))
+check('原始数据的步号与面板行共用同一列（第1步…第5步）', rawBlock !== null && ['第1步', '第2步', '第3步', '第4步', '第5步'].every((k) => rawBlock.textContent.includes(k)))
 check('面板里每一步的 DOM 也带 data-step（可在 devtools 里定位）', slot.querySelector('[data-turn-steps] [data-step="1"]') !== null)
 await click(usageBox.querySelector('[data-raw-toggle]'))
 check('再点一次收起原始数据', usageBox.querySelector('[data-turn-raw]') === null)
@@ -338,6 +342,36 @@ check('用时弹层总-分结构（" -" 前缀）', timeText.includes('本轮总
 check('询问用时单独一行（不并入工具调用）', timeText.includes('-询问用时20秒'))
 check('补上「其他」让分项与总用时对得上（已扣除询问用时）', timeText.includes('-其他2秒'))
 check('首 token / TPS 来自主机端（不受加载窗口限制）', timeText.includes('-输出速度（TPS）43 tok/s') && timeText.includes('-首 token 用时（TTFT）1.2秒'))
+
+/*
+ * 回归：投影里 cacheRead > prompt（totalTokens 和 cacheRead 对不上，流式/换投影时出现过）。
+ * 旧实现会算出负数 miss，然后 `while (scaledDoubleGap <= denominatorTens)` 死循环 —— 整页卡死。
+ * 现在 cacheRead 先夹进 [0, prompt]，命中率落到 100.00%；这条断言如果让测试挂住，就是死循环回来了。
+ */
+{
+  const badNode = {
+    kind: 'turn-tail',
+    key: 'node-bad',
+    location: { kind: 'turn', turn: { turn: 9, start: { time: 0 }, end: { time: 1000 } } },
+    data: {
+      closing: { finalNode: { messageId: 'msg-bad' } },
+      tokenUsage: { uncachedInputTokens: 10, cacheReadTokens: 9000000, cacheWriteTokens: 0, outputTokens: 0, totalTokens: 1000 },
+    },
+  }
+  const badHost = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(badHost)
+  const badRoot = createRoot(badHost)
+  await act(async () => {
+    badRoot.render(React.createElement(turnComp, {
+      t, messageId: 'msg-bad', sessionId: 'session-bad',
+      useChat: (selector) => selector({ nodes: { values: () => [badNode] } }),
+    }))
+  })
+  await flush()
+  await click(badHost.querySelector('button.SSPv_trigger'))
+  const badText = badHost.textContent ?? ''
+  check('投影不一致（cacheRead > prompt）时命中率夹到 100.00%，不会死循环', badText.includes('缓存命中率100.00%'))
+}
 
 // ---------- CSS 覆盖选择器 ----------
 const fixture = dom.window.document.createElement('div')
