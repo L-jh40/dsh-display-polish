@@ -293,21 +293,25 @@ check('工具调用金额与明细', usageText.includes('工具调用所在步�
 check('present 按官方叫法显示为「交付文件」', usageText.includes('交付文件 ×1 → 0.0020 元'))
 check('子工具按层级显示（工具下面的 pwsh / 读取）', usageText.includes('pwsh ×3 → 0.0265 元') && usageText.includes('读取 ×1 → 0.0052 元'))
 check('每步子工具也按层级显示', usageText.includes('-pwsh ×2') && usageText.includes('-读取 ×1'))
-/* ---- 1.1 按步：单工具跟在步头后，两个工具才换行 ---- */
-check('只有一个工具时跟步头同一行（第1步 …）：运行代码 ×1）', usageText.includes('第1步（0.0156 元，0.00%）：运行代码 ×1'))
-const twoToolRow = slot.querySelector('[data-turn-steps] .SSPv_stepTools')
-check('两个工具时才另起一行，并在「、」处分隔', twoToolRow !== null && twoToolRow.textContent.includes('读取 ×1、搜索文件内容 ×1'))
+/* ---- 1.1 按步：英文括号/冒号，单工具跟随步头，多工具各占一行并对齐 ---- */
+check('步头格式：第1步 (0.0156 元，0.00%):运行代码 ×1', usageText.includes('第1步 (0.0156 元，0.00%):运行代码 ×1'))
+const head5 = slot.querySelector('[data-turn-steps] [data-step="5"]')
+const twoToolRow = head5 === null ? null : head5.nextElementSibling
+const twoToolLines = twoToolRow === null ? [] : [...twoToolRow.querySelectorAll('.SSPv_stepToolLine')].map((el) => el.textContent)
+check('多个工具各占一行（第5步：读取 ×1 / 搜索文件内容 ×1）', twoToolRow !== null && twoToolLines.includes('读取 ×1') && twoToolLines.includes('搜索文件内容 ×1'))
 check('按步明细每步都出现（含没有工具调用的纯思考步）', ['第1步', '第2步', '第3步', '第4步', '第5步'].every((k) => usageText.includes(k)))
-check('步头缓存命中率两位小数、末位 0 也写（第2步 96.77%）', usageText.includes('第2步（0.0161 元，96.77%）'))
+check('步头缓存命中率两位小数、末位 0 也写（第2步 96.77%）', usageText.includes('第2步 (0.0161 元，96.77%):'))
 check('4 个 token 桶不再写进按步行（只在原始数据里）', !usageText.includes('未缓存 5,424') && !usageText.includes('缓存读 9,000'))
 const stepsEl = slot.querySelector('[data-turn-steps] .SSPv_steps')
-const stepNos = stepsEl === null ? [] : [...stepsEl.children].filter((el) => el.classList.contains('SSPv_stepNo'))
-check('步号数字居中在定宽槽里（第/步对齐，不额外垫整格空格）', stepNos.length === 5 && stepNos[0].textContent === '第1步' && stepNos[0].querySelector('.SSPv_stepDigits')?.style.width === '1ch' && cssText.includes('.SSPv_stepDigits{text-align:center'))
-/* ---- 1.2 上下文里未命中缓存的旧对话 + 额外金额 ---- */
-check('上下文缓存（估算）区块出现', usageText.includes('上下文缓存（估算）') && usageText.includes('旧对话缓存失效'))
-check('首步未缓存输入当上下文基准，并给出「比命中多付」', usageText.includes('首步未缓存输入（基准）') && usageText.includes('5,424 tok（比全部命中缓存多付 0.0144 元）'))
-check('失效 = min(上一步, 本步) − 本步缓存读，压缩步也计入（1,000 + 1,800 = 2,800 tok → 0.0074 元）', usageText.includes('2,800 tok（额外 0.0074 元）'))
-check('压缩步打「上下文压缩」标记，且失效不会超过本轮总额', usageText.includes('上下文压缩') && usageText.includes('第4步（0.0020 元，10.00%）'))
+const stepHeads = stepsEl === null ? [] : [...stepsEl.children].filter((el) => el.classList.contains('SSPv_stepHead'))
+check('步号数字居中在定宽槽里（第/步对齐，不额外垫整格空格）', stepHeads.length === 5 && stepHeads[0].textContent.startsWith('第1步') && stepHeads[0].querySelector('.SSPv_stepDigits')?.style.width === '1ch' && cssText.includes('.SSPv_stepDigits{text-align:center'))
+check('100% 不写小数、但补两个半角空格保持宽度', cssText.includes('" ".repeat(Math.max(0, decimalPlaces)) + "100"'))
+/* ---- 1.2 上下文缓存：逐次失效事件（步号 + 占比 + 原因 + tok + 金额） ---- */
+check('上下文缓存（估算）区块出现', usageText.includes('上下文缓存（估算）') && usageText.includes('首步未缓存输入（基准）'))
+check('首步未缓存输入当上下文基准，并给出「比命中多付」', usageText.includes('5,424 tok（比全部命中缓存多付 0.0144 元）'))
+check('失效事件：第3步 前缀改写 1,000 tok / 0.0027 元', usageText.includes('第3步 (失效11%, 额外0.0027元): 前缀改写, 1,000 tok'))
+check('压缩步也计失效，并标「上下文压缩」和原因（压缩）', usageText.includes('第4步 (失效19%, 额外0.0048元): 前缀改写（压缩）, 1,800 tok') && usageText.includes('上下文压缩'))
+check('正常对话（只追加）不再出现量化尾差事件', !usageText.includes('失效0%') && !usageText.includes('141 tok'))
 /* ---- 原始数据：整理过的按步 token 桶（不是 JSON / 代码块） ---- */
 const rawToggle = usageBox.querySelector('[data-raw-toggle]')
 check('弹层底部有「原始数据」按钮', rawToggle !== null && rawToggle.textContent.includes('原始数据'))
@@ -370,7 +374,7 @@ check('首 token / TPS 来自主机端（不受加载窗口限制）', timeText.
   await flush()
   await click(badHost.querySelector('button.SSPv_trigger'))
   const badText = badHost.textContent ?? ''
-  check('投影不一致（cacheRead > prompt）时命中率夹到 100.00%，不会死循环', badText.includes('缓存命中率100.00%'))
+  check('投影不一致（cacheRead > prompt）时命中率夹到 100%，不会死循环', badText.includes('100%') && !badText.includes('100.00%'))
 }
 
 // ---------- CSS 覆盖选择器 ----------
