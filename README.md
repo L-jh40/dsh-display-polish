@@ -35,25 +35,23 @@ granularity.
   call count and the share of the step cost it accounts for.
 - **Duration popover**: total run time split into model / tool / wait-for-user /
   ask-wait / other, plus TTFT and TPS.
-- **Per-step detail (0.5.0, revised in 0.5.4)**: one line per step, including
-  pure-thinking steps with no tool call — `第1步（0.0186 元，81.02%）：读取 ×1`.
-  A step with exactly one tool keeps it on the head line; two or more tools move
-  to their own `读取 ×1、pwsh ×1` line (wrapping only at the separators, never
-  mid-tool). The hit rate always keeps two decimals, trailing zeros included
-  (99.90% / 100.00%). The step digits sit centred in a fixed-width slot, so
-  `第` / `步` align vertically, two-digit numbers fill it exactly and one-digit
-  numbers no longer leave a whole blank cell. The four token buckets (uncached /
+- **Per-step detail (0.5.0, revised in 0.5.5)**: a two-column layout —
+  `第15步 (0.0137 元，85.86%):搜索文件内容 ×1`; with several tools the first stays
+  on the head line and each further tool (and sub-tool, `-pwsh ×1`) gets its own
+  line aligned to the tool column. Half-width parentheses and colon; the hit rate
+  keeps two decimals, **100% renders as `  100%`** (two leading half-width spaces
+  keep the column width). Step digits sit centred in a fixed-width slot so `第` /
+  `步` align. The four token buckets (uncached /
   cache read / cache write / output) live **only in the raw-data block**.
-- **Context cache (estimated, 0.5.0, revised in 0.5.4)**: `min(previous prompt,
-  this step prompt) − this step's cache read` is the part of the old conversation
-  that was re-billed uncached; multiplied by (uncached price − cache-read price)
-  it becomes the **extra money** that miss cost. The block only appears when
-  something actually expired; steps where the prompt shrank (context compaction)
-  still count, but only for what was actually re-sent, and are tagged
-  `上下文压缩`, so the estimate stays below the turn's own spend. The first
-  step's uncached input is the context
-  baseline, and on the very first turn it also reports what a full cache hit
-  would have saved.
+- **Context cache (estimated, 0.5.0, revised in 0.5.5)**: cache loss uses the
+  64-token aligned identity `64·floor(T/64) − this step's cache read` (T = previous
+  step uncached + cache read + output), so a normal append-only step reports zero.
+  Every miss above 184 tok gets its own line —
+  `第1步 (失效100%, 额外0.4312元): 缓存回收, 440,000 tok` — with its share, extra
+  money and reason (cache evicted / prefix rewritten / prefix rewritten
+  (compacted)). The block only appears when something actually expired; the first
+  step's uncached input is the context baseline, and on the very first turn it
+  also reports what a full cache hit would have saved.
 - **Raw data (0.5.0 / 0.5.2)**: an unobtrusive `原始数据` button at the bottom of
   the popover, which expands into a readable per-step token list —
   `第9步  未缓存 10,465 · 缓存读 44,672 · 缓存写 0 · 输出 323` — not a JSON
