@@ -437,7 +437,7 @@ function renderHtml(result) {
   <div class="panel">
     <h2>结论</h2>
     <p class="note">
-      <b>相关是有的，但不是线性的：</b>间隔 15 分钟以内，首步平均只丢 ${fmtPct(buckets[0].avgMissPct)} 的上下文（基本是 3 块尾差）；
+      <b>相关是有的，但不是线性的：</b>间隔 15 分钟以内，首步平均只丢 ${fmtPct(buckets[0].avgMissPct)} 的上下文；
       1–2 小时升到 ${fmtPct(buckets[4].avgMissPct)}，隔夜（12–24 小时）${fmtPct(buckets[6].avgMissPct)}；
       <b>2 天以后明显变脸</b>（2–7 天 ${fmtPct(buckets[8].avgMissPct)}），<b>超过 7 天几乎必然全失效</b>（${fmtPct(buckets[9].avgMissPct)}，${fmtPct(buckets[9].missRate)} 的轮次 >${FLOOR} tok）。
       全程 Pearson r = ${correlation.pearson.toFixed(2)}（gap 小时 × 首步失效 tok），log-log r = ${correlation.logPearson.toFixed(2)}，Spearman ρ = ${correlation.spearman.toFixed(2)}。
