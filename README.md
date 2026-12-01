@@ -35,7 +35,7 @@ granularity.
   call count and the share of the step cost it accounts for.
 - **Duration popover**: total run time split into model / tool / wait-for-user /
   ask-wait / other, plus TTFT and TPS.
-- **Per-step detail (0.5.0, revised in 0.5.5)**: a two-column layout —
+- **Per-step detail (0.5.0, revised in 0.5.6)**: a two-column layout —
   `第15步 (0.0137 元，85.86%):搜索文件内容 ×1`; with several tools the first stays
   on the head line and each further tool (and sub-tool, `-pwsh ×1`) gets its own
   line aligned to the tool column. Half-width parentheses and colon; the hit rate
@@ -43,15 +43,19 @@ granularity.
   keep the column width). Step digits sit centred in a fixed-width slot so `第` /
   `步` align. The four token buckets (uncached /
   cache read / cache write / output) live **only in the raw-data block**.
-- **Context cache (estimated, 0.5.0, revised in 0.5.5)**: cache loss uses the
-  64-token aligned identity `64·floor(T/64) − this step's cache read` (T = previous
-  step uncached + cache read + output), so a normal append-only step reports zero.
-  Every miss above 184 tok gets its own line —
-  `第1步 (失效100%, 额外0.4312元): 缓存回收, 440,000 tok` — with its share, extra
-  money and reason (cache evicted / prefix rewritten / prefix rewritten
-  (compacted)). The block only appears when something actually expired; the first
-  step's uncached input is the context baseline, and on the very first turn it
-  also reports what a full cache hit would have saved.
+  Steps that missed the cache or were compacted show their hit rate **bold and
+  brighter**, and the `上下文压缩` tag is smaller and dimmer.
+- **Context cache (0.5.0, revised in 0.5.6)**: cache loss uses the 64-token aligned
+  identity `64·floor(T/64) − this step's cache read` (T = previous step uncached +
+  cache read + output), so a normal append-only step reports zero. The total extra
+  cost is followed by one line per miss above **192 tok**, with a line break after
+  the colon — `第 1步 (失效100%，额外0.4312元)：` / `缓存回收，440,000 tok` — plus
+  the reason (cache evicted / prefix rewritten / prefix rewritten (compacted)).
+  Step numbers align like the per-step list; the block only appears when something
+  actually expired.
+- **Cache-loss analysis (`tools/cache-loss/`)**: a read-only scanner over every
+  session that buckets first-step cache loss by the time since the previous turn
+  and renders bar charts plus correlation coefficients (see that folder's README).
 - **Raw data (0.5.0 / 0.5.2)**: an unobtrusive `原始数据` button at the bottom of
   the popover, which expands into a readable per-step token list —
   `第9步  未缓存 10,465 · 缓存读 44,672 · 缓存写 0 · 输出 323` — not a JSON
