@@ -35,7 +35,7 @@ granularity.
   call count and the share of the step cost it accounts for.
 - **Duration popover**: total run time split into model / tool / wait-for-user /
   ask-wait / other, plus TTFT and TPS.
-- **Per-step detail (0.5.0, revised in 0.5.6)**: a two-column layout —
+- **Per-step detail (0.5.0, revised in 0.6.0)**: a two-column layout —
   `第15步 (0.0137 元，85.86%):搜索文件内容 ×1`; with several tools the first stays
   on the head line and each further tool (and sub-tool, `-pwsh ×1`) gets its own
   line aligned to the tool column. Half-width parentheses and colon; the hit rate
@@ -44,23 +44,27 @@ granularity.
   `步` align. The four token buckets (uncached /
   cache read / cache write / output) live **only in the raw-data block**.
   Steps that missed the cache or were compacted show their hit rate **bold and
-  brighter**, and the `上下文压缩` tag is smaller and dimmer.
-- **Context cache (0.5.0, revised in 0.5.6)**: cache loss uses the 64-token aligned
-  identity `64·floor(T/64) − this step's cache read` (T = previous step uncached +
-  cache read + output), so a normal append-only step reports zero. The total extra
-  cost is followed by one line per miss above **192 tok**, with a line break after
-  the colon — `第 1步 (失效100%，额外0.4312元)：` / `缓存回收，440,000 tok` — plus
-  the reason (cache evicted / prefix rewritten / prefix rewritten (compacted)).
-  Step numbers align like the per-step list; the block only appears when something
-  actually expired.
+  brighter**, and the `上下文压缩` tag is **bold and brighter** too.
+- **Context cache (0.5.0, revised in 0.6.0)**: `miss = previous step (uncached +
+  cache read + output) − this step's cache read`, without 64-token rounding. The
+  total extra cost is followed by one line per miss above **255 tok**, with a line
+  break after the colon — `第 1步 (失效100%，额外0.4312元)：` / `缓存回收，440,000 tok` —
+  plus the reason (cache evicted / prefix rewritten / prefix rewritten (compacted) /
+  model/mode changed / tool schema changed / context injected). The reason comes
+  from host-side fingerprints: the request header's config and tools, and the
+  system message content hash. Step numbers align like the per-step list; the
+  block only appears when something actually expired.
 - **Cache-loss analysis (`tools/cache-loss/`)**: a read-only scanner over every
-  session that buckets first-step cache loss by the time since the previous turn
-  and renders bar charts plus correlation coefficients (see that folder's README).
-- **Raw data (0.5.0 / 0.5.2)**: an unobtrusive `原始数据` button at the bottom of
+  session that buckets each step's cache loss by the time since the previous step,
+  excluding compaction, header changes, system-prompt changes and new request
+  series, then renders bar charts plus correlation stats (see that folder's README).
+- **Raw data (0.5.0 / 0.6.0)**: an unobtrusive `原始数据` button at the bottom of
   the popover, which expands into a readable per-step token list —
-  `第9步  未缓存 10,465 · 缓存读 44,672 · 缓存写 0 · 输出 323` — not a JSON
-  code block. Each row in the panel also carries a `data-step` attribute so the
-  two can be matched one by one.
+  `第9步  未缓存 10,465 · 缓存读 44,672 · 缓存写 0 · 输出 323 · 失效 36 tok` — not a
+  JSON code block, including each step's own miss tokens. Each row in the panel
+  also carries a `data-step` attribute so the two can be matched one by one.
+- **Sub-tool total**: `合计 N 次 → X 元` now sits on the **first line** of the
+  sub-tool block, right under its title.
 - **中文 / EN (0.5.0)**: Chinese by default; the switch lives in the **session
   statistics popover** footer, not in the per-turn popover (which can hold
   hundreds of steps). In Chinese the popover says `第1步` rather than `step 1`,

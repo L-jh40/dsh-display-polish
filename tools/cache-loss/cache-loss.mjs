@@ -1,28 +1,25 @@
 #!/usr/bin/env node
 /**
- * DSH 缓存失效 × 空闲时间 分析器（只读，不改任何 DSH 文件）。
+ * DSH 缓存失效 × 距上一步时间（只读分析）。
  *
- * 目标：回答「缓存失效到底跟『离上一次对话过了多久』有多强的关系」。
+ * 目标：判断服务端到底按什么节奏回收前缀缓存，从而指导「隔多久要补一句话保温」。
+ *
+ * 和前一版的区别：
+ *   - 参照从「上一轮」改成「上一步」：一轮对话里两步之间只隔几秒，正好用来看短 TTL；
+ *   - 失效公式去掉 64 取整（E = 上一步 T − 本步缓存读），由 >255 tok 的阈值滤掉正常步的块尾差（0–3 块 + 尾差）；
+ *   - 剔除压缩、剔除请求头变化（模型/模式、工具表）以及新序列起点，
+ *     剩下的失效才更像「纯时间导致的回收」。
  *
  * 数据来源：%USERPROFILE%\.dsh\sessions\<工作区>\<会话>\session.vN.jsonl.zstd
- *   - 每个会话目录取版本号最高的那个文件（v4 > v3 > 无版本）。
- *   - 文件由很多个独立的 zstd 帧首尾相接组成（每次 append 一帧），
- *     所以不能用 zlib 的流式解压（它只读第一帧），这里按 RFC 8878 手动切帧。
- *   - 只关心 turn/start、turn/end、assistant/message（带 usage）。
+ *   - 每个会话目录取版本号最高的文件（v4 > v3 > 无版本）。
+ *   - 会话文件由很多个独立 zstd 帧首尾相接（每次 append 一帧），
+ *     Node 的流式解压只读第一帧，所以这里按 RFC 8878 手动切帧。
+ *   - 只关心 step/start、step/end、assistant/message（usage）、request/header、system/message。
  *
- * 口径（与面板 0.5.6 一致）：
+ * 口径：
  *   T_i    = 未缓存 + 缓存读 + 输出（不含缓存写：DeepSeek 侧没有）
- *   该命中 = 64 × ⌊T_{i-1} / 64⌋
- *   失效 E = 该命中 − 本步缓存读（夹到本步 prompt 以内；压缩步按 prompt − 缓存读）
- *   只统计 E > 192 tok 的失效（正常一步最多 3 块 = 192 tok 的尾差）。
- *
- * 「首步」= 每轮第一次请求。只有它的 prompt 里带着上一轮的完整上下文，
- * 所以「首步失效」才是空闲过期最直接的信号；轮内后续步的失效大多是
- * 系统提示词/工具表变化或压缩（本脚本把压缩单独计数）。
- *
- * 排除项（都会在报告里注明）：
- *   - 相邻两轮模型/提供方变了 → 缓存本来就不共享，必然全失效（routeChanged）。
- *   - 本轮首步就是压缩步 → 失效由压缩造成，不是空闲（firstCompacted）。
+ *   失效 E = T_{i-1} − 本步缓存读，夹到本步 prompt 以内；压缩步按 prompt − 缓存读
+ *   只统计 E > 255 tok 的失效（正常一步最多 3 块 + 尾差 = 255 tok）。
  *
  * 用法：
  *   node tools/cache-loss/cache-loss.mjs
@@ -33,6 +30,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import zlib from 'node:zlib';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -55,8 +53,7 @@ function parseArgs(argv) {
 const args = parseArgs(process.argv.slice(2));
 const ROOT = path.resolve(args.root ?? path.join(os.homedir(), '.dsh', 'sessions'));
 const OUT = path.resolve(HERE, args.out ?? 'out');
-const FLOOR = Number(args.floor ?? 192);
-const BLOCK = 64;
+const FLOOR = Number(args.floor ?? 255);
 const SHRINK = 1024;
 
 /* ---------------- zstd 多帧解压 ---------------- */
@@ -108,16 +105,37 @@ function readRecords(file) {
 	for (const [from, to] of frames(buf)) {
 		const text = zlib.zstdDecompressSync(buf.subarray(from, to)).toString('utf8');
 		for (const line of text.split('\n')) {
-			if (line.length === 0 || line.charCodeAt(0) !== 123) continue; // 只解析以 { 开头的行
+			if (line.length === 0 || line.charCodeAt(0) !== 123) continue;
 			try { records.push(JSON.parse(line)); } catch { /* 半截行/脏行跳过 */ }
 		}
 	}
 	return records;
 }
 
+/* ---------------- 请求头指纹 ---------------- */
+
+/** 稳定 JSON（对象键排序、数组保序）。 */
+function stableJson(value) {
+	if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+	if (Array.isArray(value)) return '[' + value.map(stableJson).join(',') + ']';
+	return '{' + Object.keys(value).sort().map((key) => JSON.stringify(key) + ':' + stableJson(value[key])).join(',') + '}';
+}
+
+function hash(value) {
+	return createHash('sha1').update(stableJson(value)).digest('hex').slice(0, 12);
+}
+
+/** 与 balance-meter 的 headerFingerprint 完全同口径：config（含 adapterDefaults）与 tools。 */
+function headerFingerprint(header) {
+	if (header === null || typeof header !== 'object') return null;
+	return {
+		config: hash({ config: header.config ?? null, adapterDefaults: header.adapterDefaults ?? null }),
+		tools: hash(header.tools ?? []),
+	};
+}
+
 /* ---------------- 扫会话 ---------------- */
 
-/** 每个会话目录只取版本最高的文件（v4 > v3 > 无版本）。 */
 function listSessions(root) {
 	if (!fs.existsSync(root)) throw new Error('找不到会话目录：' + root);
 	const sessions = [];
@@ -139,126 +157,151 @@ function listSessions(root) {
 	return sessions;
 }
 
-/* ---------------- 逐轮计算 ---------------- */
+/* ---------------- 逐步计算 ---------------- */
 
 function analyzeSession(meta, records) {
+	/** (turn:step) → 该步的记录（重试/重复消息取最后一条）。 */
 	const steps = new Map();
-	const turnStart = new Map();
-	const turnEnd = new Map();
+	let open = null;
+	let currentHeader = null;
+	let currentSystem = null;
+	/** 请求头里的 startsSeries：挂到下一条完成的步上。 */
+	let pendingSeries = false;
+
 	for (const record of records) {
-		if (record.type === 'turn/start') turnStart.set(record.data?.turn, record.time);
-		else if (record.type === 'turn/end') turnEnd.set(record.data?.turn, record.time);
-		else if (record.type === 'assistant/message') {
-			const usage = record.data?.usage;
-			if (usage === void 0 || usage === null) continue;
-			const source = record.data.message?.source ?? {};
-			steps.set(record.data.turn + ':' + record.data.step, {
-				turn: record.data.turn,
-				step: record.data.step,
-				time: record.time,
-				input: usage.inputTokens ?? 0,
-				cacheRead: usage.cacheReadTokens ?? 0,
-				cacheWrite: usage.cacheWriteTokens ?? 0,
-				output: usage.outputTokens ?? 0,
-				provider: source.provider ?? '?',
-				model: source.model ?? '?',
-			});
-		}
-	}
-	const byTurn = new Map();
-	for (const step of steps.values()) {
-		if (!byTurn.has(step.turn)) byTurn.set(step.turn, []);
-		byTurn.get(step.turn).push(step);
-	}
-	const turns = [...byTurn.keys()].sort((a, b) => a - b);
-	const rows = [];
-	let previousLast = null;
-	let previousEnd = null;
-	for (const turn of turns) {
-		const list = byTurn.get(turn).sort((a, b) => a.step - b.step);
-		const start = turnStart.get(turn) ?? list[0].time;
-		const end = turnEnd.get(turn) ?? list[list.length - 1].time;
-		const first = list[0];
-		const routeChanged = previousLast !== null && (previousLast.model !== first.model || previousLast.provider !== first.provider);
-		let prevT = previousLast === null ? void 0 : previousLast.input + previousLast.cacheRead + previousLast.output;
-		let firstExpected = 0;
-		let firstLost = 0;
-		let firstCompacted = false;
-		const events = [];
-		for (const step of list) {
-			const prompt = step.input + step.cacheRead + step.cacheWrite;
-			if (prevT !== void 0 && prevT > 0) {
-				const expected = Math.floor(prevT / BLOCK) * BLOCK;
-				const compacted = prompt + SHRINK < expected;
-				const lost = compacted ? Math.max(0, prompt - step.cacheRead) : Math.max(0, Math.min(expected, prompt) - step.cacheRead);
-				if (step === first) {
-					firstExpected = expected;
-					firstLost = Math.max(0, Math.min(expected, prompt) - step.cacheRead);
-					firstCompacted = compacted;
-				}
-				if (lost > FLOOR) events.push({ step: step.step, lost, pct: expected > 0 ? Math.min(100, Math.round(lost / expected * 100)) : 100, compacted });
+		const data = record.data;
+		switch (record.type) {
+			case 'step/start':
+				open = { turn: data?.turn, step: data?.step, start: record.time };
+				break;
+			case 'request/header': {
+				currentHeader = headerFingerprint(data?.header);
+				if (data?.startsSeries === true) pendingSeries = true;
+				break;
 			}
-			prevT = prompt + step.output;
+			case 'system/message': {
+				if (data?.message?.content !== void 0) currentSystem = hash(data.message.content);
+				break;
+			}
+			case 'assistant/message': {
+				const usage = data?.usage;
+				if (usage === void 0 || usage === null || typeof data?.step !== 'number') break;
+				const key = data.turn + ':' + data.step;
+				const previous = steps.get(key);
+				steps.set(key, {
+					turn: data.turn,
+					step: data.step,
+					start: open !== null && open.turn === data.turn && open.step === data.step ? open.start : (previous?.start ?? null),
+					end: record.time,
+					time: record.time,
+					input: usage.inputTokens ?? 0,
+					cacheRead: usage.cacheReadTokens ?? 0,
+					cacheWrite: usage.cacheWriteTokens ?? 0,
+					output: usage.outputTokens ?? 0,
+					header: currentHeader,
+					system: currentSystem,
+					series: pendingSeries,
+				});
+				break;
+			}
+			case 'step/end': {
+				const key = data?.turn + ':' + data?.step;
+				const step = steps.get(key);
+				if (step !== undefined) {
+					step.end = record.time;
+					if (open !== null && open.turn === data?.turn && open.step === data?.step) open = null;
+				}
+				pendingSeries = false;
+				break;
+			}
 		}
-		const gapMs = previousEnd === null ? null : start - previousEnd;
-		const miss = events.filter((event) => !event.compacted);
+	}
+
+	const ordered = [...steps.values()].sort((a, b) => a.time - b.time);
+	const rows = [];
+	let previous = null;
+	for (const step of ordered) {
+		const gapMs = previous === null || step.start === null || previous.end === null ? null : step.start - previous.end;
+		let prevT = 0;
+		let prompt = step.input + step.cacheRead + step.cacheWrite;
+		if (previous !== null) prevT = previous.input + previous.cacheRead + previous.output;
+		let lost = null;
+		let compacted = false;
+		let headerChanged = null;
+		let systemChanged = false;
+		if (previous !== null && prevT > 0) {
+			compacted = prompt + SHRINK < prevT;
+			lost = compacted ? Math.max(0, prompt - step.cacheRead) : Math.max(0, Math.min(prevT, prompt) - step.cacheRead);
+			const before = previous.header;
+			const now = step.header;
+			if (before !== null && now !== null) {
+				const config = before.config !== now.config;
+				const tools = before.tools !== now.tools;
+				if (config || tools) headerChanged = config && tools ? 'both' : config ? 'config' : 'tools';
+			}
+			systemChanged = typeof previous.system === 'string' && typeof step.system === 'string' && previous.system !== step.system;
+		}
 		rows.push({
 			session: meta.session,
 			workspace: meta.workspace,
-			turn,
-			start,
+			turn: step.turn,
+			step: step.step,
+			time: step.time,
+			start: step.start,
 			gapMs,
-			steps: list.length,
-			model: first.model,
-			provider: first.provider,
-			routeChanged,
-			firstExpected,
-			firstLost,
-			firstCompacted,
-			events,
-			missTokens: miss.reduce((sum, event) => sum + event.lost, 0),
-			compactTokens: events.filter((event) => event.compacted).reduce((sum, event) => sum + event.lost, 0),
+			prompt,
+			cacheRead: step.cacheRead,
+			prevT,
+			lost,
+			compacted,
+			headerChanged,
+			systemChanged,
+			series: step.series,
 		});
-		previousLast = list[list.length - 1];
-		previousEnd = end;
+		previous = step;
 	}
 	return rows;
 }
 
-/* ---------------- 统计 ---------------- */
+/* ---------------- 分桶 ---------------- */
 
 const BUCKETS = [
-	{ lo: 0, hi: 5 / 60, label: '0–5分', short: '0–5m' },
-	{ lo: 5 / 60, hi: 15 / 60, label: '5–15分', short: '5–15m' },
-	{ lo: 15 / 60, hi: 30 / 60, label: '15–30分', short: '15–30m' },
-	{ lo: 30 / 60, hi: 1, label: '30–60分', short: '30–60m' },
-	{ lo: 1, hi: 2, label: '1–2时', short: '1–2h' },
-	{ lo: 2, hi: 12, label: '2–12时', short: '2–12h' },
-	{ lo: 12, hi: 24, label: '12–24时', short: '12–24h' },
-	{ lo: 24, hi: 48, label: '1–2天', short: '1–2d' },
-	{ lo: 48, hi: 168, label: '2–7天', short: '2–7d' },
-	{ lo: 168, hi: Infinity, label: '>7天', short: '>7d' },
+	{ lo: 0, hi: 1, label: '0–1秒' },
+	{ lo: 1, hi: 3, label: '1–3秒' },
+	{ lo: 3, hi: 60, label: '3–60秒' },
+	{ lo: 60, hi: 300, label: '1–5分' },
+	{ lo: 300, hi: 900, label: '5–15分' },
+	{ lo: 900, hi: 3600, label: '15–60分' },
+	{ lo: 3600, hi: 21600, label: '1–6时' },
+	{ lo: 21600, hi: 86400, label: '6–24时' },
+	{ lo: 86400, hi: 172800, label: '1–2天' },
+	{ lo: 172800, hi: 345600, label: '2–4天' },
+	{ lo: 345600, hi: 604800, label: '4–7天' },
+	{ lo: 604800, hi: Infinity, label: '>7天' },
 ];
+
+const seconds = (row) => row.gapMs / 1000;
 
 function bucketize(rows) {
 	return BUCKETS.map((bucket) => {
-		const set = rows.filter((row) => row.gapMs / 3600000 >= bucket.lo && row.gapMs / 3600000 < bucket.hi);
+		const set = rows.filter((row) => seconds(row) >= bucket.lo && seconds(row) < bucket.hi);
 		const n = set.length;
-		const misses = set.filter((row) => row.firstLost > FLOOR);
-		const sum = (fn) => set.reduce((total, row) => total + fn(row), 0);
-		const sorted = set.map((row) => row.firstLost).sort((a, b) => a - b);
+		const misses = set.filter((row) => row.isMiss);
+		const sorted = misses.map((row) => row.lost).sort((a, b) => a - b);
 		return {
 			...bucket,
 			n,
 			missTurns: misses.length,
 			missRate: n === 0 ? 0 : misses.length / n,
-			avgMissPct: n === 0 ? 0 : sum((row) => row.firstExpected > 0 ? Math.min(1, row.firstLost / row.firstExpected) : 0) / n,
-			avgTokens: n === 0 ? 0 : sum((row) => row.firstLost) / n,
-			medTokens: n === 0 ? 0 : sorted[Math.floor(n / 2)],
-			p90Tokens: n === 0 ? 0 : sorted[Math.floor(n * 0.9)],
+			avgLossPct: n === 0 ? 0 : set.reduce((sum, row) => sum + row.lost / row.prevT, 0) / n,
+			avgTokens: misses.length === 0 ? 0 : misses.reduce((sum, row) => sum + row.lost, 0) / misses.length,
+			medTokens: misses.length === 0 ? 0 : sorted[Math.floor(misses.length / 2)],
+			p90Tokens: misses.length === 0 ? 0 : sorted[Math.floor(misses.length * 0.9)],
 		};
 	});
 }
+
+/* ---------------- 统计 ---------------- */
 
 function mean(values) {
 	return values.reduce((sum, value) => sum + value, 0) / values.length;
@@ -296,7 +339,7 @@ function ranks(values) {
 	return result;
 }
 
-/* ---------------- 报告 ---------------- */
+/* ---------------- 渲染 ---------------- */
 
 const fmtInt = (value) => Math.round(value).toLocaleString('en-US');
 const fmtPct = (value) => (value * 100).toFixed(value >= 0.995 ? 0 : value >= 0.1 ? 0 : 1) + '%';
@@ -304,19 +347,20 @@ const fmtK = (value) => value >= 1e6 ? (value / 1e6).toFixed(1) + 'M' : value >=
 const esc = (value) => String(value).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 function svgBarChart(buckets, pick, options) {
-	const width = 920;
+	const width = 980;
 	const height = 300;
-	const pad = { left: 52, right: 14, top: 22, bottom: 74 };
+	const pad = { left: 54, right: 14, top: 22, bottom: 86 };
 	const innerW = width - pad.left - pad.right;
 	const innerH = height - pad.top - pad.bottom;
 	const slot = innerW / buckets.length;
 	const barW = Math.min(44, slot * 0.58);
 	const { log, max, ticks, tickLabel, valueLabel, color, highlightLast } = options;
+	const logMin = options.logMin ?? 100;
 	const toY = (value) => {
 		if (!log) return pad.top + innerH * (1 - Math.max(0, Math.min(1, value / max)));
-		const lo = Math.log10(options.logMin ?? 100);
+		const lo = Math.log10(logMin);
 		const hi = Math.log10(max);
-		const v = Math.max(Math.pow(10, lo), Math.min(max, value));
+		const v = Math.max(logMin, Math.min(max, value));
 		return pad.top + innerH * (1 - (Math.log10(v) - lo) / (hi - lo));
 	};
 	const grid = ticks.map((tick) => {
@@ -329,12 +373,12 @@ function svgBarChart(buckets, pick, options) {
 		const x = pad.left + slot * index + (slot - barW) / 2;
 		const y = toY(value);
 		const h = pad.top + innerH - y;
-		const fill = highlightLast && index === buckets.length - 1 ? '#ff9a62' : color;
+		const hot = highlightLast && index === buckets.length - 1;
+		const fill = hot ? '#ff9a62' : color;
 		const labelY = y - 6 < pad.top ? y + 12 : y - 6;
-		const labelFill = highlightLast && index === buckets.length - 1 ? '#ffb48a' : '#9aa1a9';
-		return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(0, h).toFixed(1)}" rx="3" fill="${fill}" opacity="${bucket.missTurns === 0 ? '.35' : '.9'}"/>
-			<text x="${(x + barW / 2).toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" font-size="10.5" fill="${labelFill}">${esc(valueLabel(value))}</text>
-			<text x="${(x + barW / 2).toFixed(1)}" y="${(pad.top + innerH + 16).toFixed(1)}" text-anchor="end" font-size="11" fill="#8d939b" transform="rotate(-38 ${(x + barW / 2).toFixed(1)} ${(pad.top + innerH + 16).toFixed(1)})">${esc(bucket.label)}（${bucket.n}）</text>`;
+		return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(0, h).toFixed(1)}" rx="3" fill="${fill}" opacity="${bucket.n === 0 ? '.25' : '.9'}"/>
+			<text x="${(x + barW / 2).toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" font-size="10.5" fill="${hot ? '#ffb48a' : '#9aa1a9'}">${esc(valueLabel(value))}</text>
+			<text x="${(x + barW / 2).toFixed(1)}" y="${(pad.top + innerH + 16).toFixed(1)}" text-anchor="end" font-size="10.5" fill="#8d939b" transform="rotate(-38 ${(x + barW / 2).toFixed(1)} ${(pad.top + innerH + 16).toFixed(1)})">${esc(bucket.label)}（${bucket.n}）</text>`;
 	}).join('');
 	return `<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="${esc(options.title)}">
 		${grid}
@@ -344,23 +388,25 @@ function svgBarChart(buckets, pick, options) {
 }
 
 function renderHtml(result) {
-	const { meta, buckets, clean, correlation } = result;
+	const { meta, buckets, clean, correlation, reasons } = result;
 	const cards = [
-		['会话', String(meta.sessions), `${meta.workspaces} 个工作区`],
-		['轮数', String(meta.turns), `有效样本 ${clean.length}`],
-		['失效轮占比', fmtPct(meta.missTurnRate), `${meta.missTurns} / ${clean.length} 轮首步失效`],
-		['首步累计失效', fmtK(meta.totalFirstLost) + ' tok', `中位 ${fmtInt(meta.medianFirstLost)} tok`],
-		['相关系数 r', correlation.pearson.toFixed(2), 'gap(小时) × 首步失效 tok'],
-		['>7 天失效率', fmtPct(buckets[buckets.length - 1].missRate), `>7 天平均失效 ${fmtPct(buckets[buckets.length - 1].avgMissPct)}`],
+		['步数样本', String(clean.length), `共 ${meta.steps} 步，剔除 ${meta.steps - clean.length} 步`],
+		['失效步占比', fmtPct(meta.missRate), `${meta.missSteps} / ${clean.length} 步 >${FLOOR} tok`],
+		['累计失效', fmtK(meta.totalLost) + ' tok', `中位 ${fmtInt(meta.medianLost)} tok`],
+		['相关系数 r', correlation.pearson.toFixed(2), 'gap(秒) × 失效 tok'],
+		['短间隔失效', fmtPct(meta.shortGapMissRate), '<1 分钟的失效步占比'],
+		['>1 小时失效', fmtPct(meta.longGapMissRate), '1 小时以上的失效步占比'],
 	].map(([key, value, note]) => `<div class="card"><div class="k">${key}</div><div class="v">${value}</div><div class="n">${note}</div></div>`).join('');
 
 	const rows = buckets.map((bucket) => {
 		const hot = bucket.missRate >= 0.9 ? ' class="hi"' : '';
-		return `<tr${hot}><td>${esc(bucket.label)}</td><td>${bucket.n}</td><td>${bucket.missTurns}</td><td>${fmtPct(bucket.missRate)}</td><td>${fmtPct(bucket.avgMissPct)}</td><td>${fmtInt(bucket.avgTokens)}</td><td>${fmtInt(bucket.medTokens)}</td><td>${fmtInt(bucket.p90Tokens)}</td></tr>`;
+		return `<tr${hot}><td>${esc(bucket.label)}</td><td>${bucket.n}</td><td>${bucket.missTurns}</td><td>${fmtPct(bucket.missRate)}</td><td>${fmtPct(bucket.avgLossPct)}</td><td>${fmtInt(bucket.avgTokens)}</td><td>${fmtInt(bucket.medTokens)}</td><td>${fmtInt(bucket.p90Tokens)}</td></tr>`;
 	}).join('');
 
-	const chartPct = svgBarChart(buckets, (bucket) => bucket.avgMissPct, {
-		title: '平均首步失效比例（按距上次对话时间分桶）',
+	const reasonRows = reasons.map((reason) => `<tr><td>${esc(reason.label)}</td><td>${reason.count}</td><td>${fmtInt(reason.tokens)}</td><td>${fmtPct(reason.share)}</td></tr>`).join('');
+
+	const chartRate = svgBarChart(buckets, (bucket) => bucket.missRate, {
+		title: '失效步占比（按距上一步时间分桶）',
 		max: 1,
 		ticks: [0, 0.25, 0.5, 0.75, 1],
 		tickLabel: (value) => Math.round(value * 100) + '%',
@@ -369,7 +415,7 @@ function renderHtml(result) {
 		highlightLast: true,
 	});
 	const chartTokens = svgBarChart(buckets, (bucket) => bucket.avgTokens, {
-		title: '平均首步失效 token（对数刻度）',
+		title: '平均失效 token（对数刻度）',
 		log: true,
 		logMin: 100,
 		max: 1e6,
@@ -384,12 +430,12 @@ function renderHtml(result) {
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>DSH 缓存失效 × 空闲时间</title>
+<title>DSH 缓存失效 × 距上一步时间</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
   body { margin: 0; background: #141518; color: #d8dbe0; font: 13px/1.6 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; }
-  .wrap { max-width: 1000px; margin: 0 auto; padding: 30px 24px 60px; }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 30px 24px 60px; }
   h1 { font-size: 20px; margin: 0 0 4px; color: #f2f4f7; font-weight: 600; letter-spacing: .2px; }
   .sub { color: #8d939b; font-size: 12px; }
   .cards { display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; margin: 20px 0 6px; }
@@ -412,46 +458,64 @@ function renderHtml(result) {
 </head>
 <body>
 <div class="wrap">
-  <h1>缓存失效 × 离上一次对话的时间</h1>
-  <div class="sub">扫全部 DSH 会话：每次对话（轮）首步的缓存失效量，按距上一轮结束的时长分桶。数据来自 ${esc(meta.root)}。</div>
+  <h1>缓存失效 × 距上一步的时间</h1>
+  <div class="sub">全部 DSH 会话：每一步（不只是每轮第一步）的缓存失效，按距上一步结束的时长分桶；剔除压缩、请求头变化（模型/模式、工具表）和新序列起点。</div>
   <div class="cards">${cards}</div>
 
   <div class="panel">
-    <h2>平均首步失效比例 <span>每轮第一次请求有多大概率打不中缓存；括号里是该桶的轮数</span></h2>
-    ${chartPct}
+    <h2>失效步占比 <span>每一步里有多大比例真的打丢了缓存；括号里是样本步数</span></h2>
+    ${chartRate}
   </div>
 
   <div class="panel">
-    <h2>平均首步失效 token <span>对数刻度；断线越长，单次失效越贵</span></h2>
+    <h2>平均失效 token <span>对数刻度；间隔越长，单次丢得越多</span></h2>
     ${chartTokens}
   </div>
 
   <div class="panel">
     <h2>分桶明细</h2>
     <table>
-      <thead><tr><th>距上次对话</th><th>轮数</th><th>失效轮</th><th>失效轮占比</th><th>平均失效比例</th><th>平均失效 tok</th><th>中位 tok</th><th>P90 tok</th></tr></thead>
+      <thead><tr><th>距上一步</th><th>步数</th><th>失效步</th><th>失效步占比</th><th>平均失效比例</th><th>平均失效 tok</th><th>中位 tok</th><th>P90 tok</th></tr></thead>
       <tbody>${rows}</tbody>
+    </table>
+  </div>
+
+  <div class="panel">
+    <h2>失效原因分布 <span>剔除前；只算绝对量 &gt;${FLOOR} tok 且丢了 &gt;2% 上下文的失效</span></h2>
+    <table>
+      <thead><tr><th>原因</th><th>次数</th><th>失效 tok</th><th>占失效 token</th></tr></thead>
+      <tbody>${reasonRows}</tbody>
     </table>
   </div>
 
   <div class="panel">
     <h2>结论</h2>
     <p class="note">
-      <b>相关是有的，但不是线性的：</b>间隔 15 分钟以内，首步平均只丢 ${fmtPct(buckets[0].avgMissPct)} 的上下文；
-      1–2 小时升到 ${fmtPct(buckets[4].avgMissPct)}，隔夜（12–24 小时）${fmtPct(buckets[6].avgMissPct)}；
-      <b>2 天以后明显变脸</b>（2–7 天 ${fmtPct(buckets[8].avgMissPct)}），<b>超过 7 天几乎必然全失效</b>（${fmtPct(buckets[9].avgMissPct)}，${fmtPct(buckets[9].missRate)} 的轮次 >${FLOOR} tok）。
-      全程 Pearson r = ${correlation.pearson.toFixed(2)}（gap 小时 × 首步失效 tok），log-log r = ${correlation.logPearson.toFixed(2)}，Spearman ρ = ${correlation.spearman.toFixed(2)}。
+      <b>先看短间隔：</b>${meta.shortGapText}。
+      1–6 小时 ${fmtPct(buckets[6].missRate)}、6–24 小时 ${fmtPct(buckets[7].missRate)}，
+      隔夜大部分也还在。
     </p>
     <p class="note">
-      <b>短间隔也会失效：</b>${fmtPct(meta.shortGapMissRate)} 的短间隔轮次（&lt;15 分钟）首步仍有 &gt;${FLOOR} tok 的失效 ——
-      这些不是空闲过期，而是服务端缓存回收、系统提示词/工具表变化、或模型切换，所以「距上次对话时间」只能解释一部分。
-      因此插件里真正值得提示的是「≥2 天」这种确定性较高的场景，短间隔提示会误报。
+      <b>缓存不是到点就全灭，而是按天慢慢掉：</b>1–2 天 ${fmtPct(buckets[8].missRate)}，
+      2–4 天 ${fmtPct(buckets[9].missRate)}，4–7 天 ${fmtPct(buckets[10].missRate)}，
+      超过 7 天 ${fmtPct(buckets[11].missRate)}（${buckets[11].missTurns}/${buckets[11].n} 步）。
+      这个「越放越容易掉」的坡度就是服务端的回收节奏 —— 实战上：<b>隔天继续聊基本无损，隔两三天要先接受一次大失效，隔一周以上就当缓存不存在</b>。
+      整体 Pearson r = ${correlation.pearson.toFixed(2)}（gap 秒 × 失效 tok），log-log r = ${correlation.logPearson.toFixed(2)}，Spearman ρ = ${correlation.spearman.toFixed(2)}。
     </p>
     <p class="note">
-      <b>口径：</b>失效 tok = 64×⌊T/64⌋ − 本步缓存读（压缩步按 prompt − 缓存读），T = 上一步未缓存+缓存读+输出；
-      只计 &gt;${FLOOR} tok（正常一步最多 3 块未命中）；失效事件 ${meta.eventCount} 个，其中第 1 步占 ${fmtPct(meta.firstStepTokenShare)} 的失效 token。
-      已剔除：相邻轮模型/提供方切换 ${meta.routeChanged} 轮、首步即压缩 ${meta.firstCompacted} 轮（这些失效与空闲无关）。
-      ${meta.turnsWithoutGap} 轮是会话第一轮，没有「上一次对话」，不参与统计。
+      <b>口径与剔除：</b>失效 tok = 上一步「未缓存+缓存读+输出」− 本步缓存读（压缩步按压缩后实际输入）。
+      判定「真失效」要同时满足：绝对量 &gt;${FLOOR} tok 且丢了 &gt;2% 的上下文 ——
+      大上下文里几百 tok 的序列化尾差（&lt;1%）不算。
+      剔除：上下文压缩 ${meta.excludedCompacted} 步、请求头变化 ${meta.excludedHeader} 步、上下文注入 ${meta.excludedSystem} 步、新序列起点 ${meta.excludedSeries} 步；
+      共 ${meta.steps} 步，剩 ${clean.length} 步。
+      「请求头变化」由会话日志里的 request/header 事件还原：config（提供方/模型/推理强度）或 tools（工具表）变了才剔除；
+      「上下文注入」由 system/message 事件的内容哈希还原 —— 系统提示词本身就是请求前缀的第一段，它一变缓存必然从那里重来。
+      这两种都是确定性原因，剩下的失效才归给「时间」。
+      注意：user/developer 消息是追加在末尾的，不会破坏前缀，所以不算「前缀修改」。
+    </p>
+    <p class="note">
+      <b>怎么读：</b>短间隔里零星的大失效（尤其 cacheRead=0）更像是服务端按容量/负载回收，或模型/工具之外的提示词变化 ——
+      它们不受「隔多久发一句话」控制。要写进插件提示的话，只在「≥2 天」这种确定性较高的场景提示才有意义。
     </p>
   </div>
 
@@ -466,7 +530,7 @@ function renderHtml(result) {
 function main() {
 	console.log('扫描 ' + ROOT + ' …');
 	const sessions = listSessions(ROOT);
-	const allTurns = [];
+	const allRows = [];
 	let workspaces = new Set();
 	let sessionCount = 0;
 	for (let index = 0; index < sessions.length; index += 1) {
@@ -482,60 +546,90 @@ function main() {
 		if (rows.length === 0) continue;
 		sessionCount += 1;
 		workspaces.add(meta.workspace);
-		allTurns.push(...rows);
+		allRows.push(...rows);
 		if ((index + 1) % 20 === 0) console.log('  已读 ' + (index + 1) + '/' + sessions.length + ' 个会话…');
 	}
 
-	const withGap = allTurns.filter((row) => row.gapMs !== null && row.gapMs >= 0);
-	const routeChanged = withGap.filter((row) => row.routeChanged);
-	const firstCompacted = withGap.filter((row) => !row.routeChanged && row.firstCompacted);
-	const clean = withGap.filter((row) => !row.routeChanged && !row.firstCompacted && row.gapMs >= 0);
+	const withGap = allRows.filter((row) => row.gapMs !== null && row.gapMs >= 0 && row.lost !== null);
+	const excludedCompacted = withGap.filter((row) => row.compacted);
+	const excludedHeader = withGap.filter((row) => !row.compacted && row.headerChanged !== null);
+	const excludedSystem = withGap.filter((row) => !row.compacted && row.headerChanged === null && row.systemChanged);
+	const excludedSeries = withGap.filter((row) => !row.compacted && row.headerChanged === null && !row.systemChanged && row.series);
+	const clean = withGap
+		.filter((row) => !row.compacted && row.headerChanged === null && !row.systemChanged && !row.series)
+		.map((row) => {
+			const lost = row.lost ?? 0;
+			/* 大上下文里几百 tok 的序列化尾差不算「失效」：绝对量 >255 且丢了 >2% 才算。 */
+			return { ...row, isMiss: lost > FLOOR && lost / Math.max(1, row.prevT) > 0.02 };
+		});
 
-	const events = clean.flatMap((row) => row.events.filter((event) => !event.compacted));
-	const firstStepTokens = events.filter((event) => event.step === 1).reduce((sum, event) => sum + event.lost, 0);
-	const totalEventTokens = events.reduce((sum, event) => sum + event.lost, 0);
-	const missTurns = clean.filter((row) => row.firstLost > FLOOR);
-	const sorted = clean.map((row) => row.firstLost).sort((a, b) => a - b);
-
+	const miss = clean.filter((row) => row.isMiss);
+	const totalLost = miss.reduce((sum, row) => sum + row.lost, 0);
+	const sorted = miss.map((row) => row.lost).sort((a, b) => a - b);
 	const buckets = bucketize(clean);
+	const shortGapMissRate = (() => {
+		const short = clean.filter((row) => row.gapMs < 60000);
+		return short.length === 0 ? 0 : short.filter((row) => row.isMiss).length / short.length;
+	})();
+	const longGapMissRate = (() => {
+		const long = clean.filter((row) => row.gapMs >= 3600000);
+		return long.length === 0 ? 0 : long.filter((row) => row.isMiss).length / long.length;
+	})();
 	const correlation = {
-		pearson: pearson(clean.map((row) => row.gapMs / 3600000), clean.map((row) => row.firstLost)),
-		logPearson: pearson(clean.map((row) => Math.log1p(row.gapMs / 3600000)), clean.map((row) => Math.log1p(row.firstLost))),
-		spearman: pearson(ranks(clean.map((row) => row.gapMs)), ranks(clean.map((row) => row.firstLost))),
+		pearson: pearson(clean.map((row) => row.gapMs / 1000), clean.map((row) => row.lost)),
+		logPearson: pearson(clean.map((row) => Math.log1p(row.gapMs / 1000)), clean.map((row) => Math.log1p(row.lost))),
+		spearman: pearson(ranks(clean.map((row) => row.gapMs)), ranks(clean.map((row) => row.lost))),
 	};
+
+	const reasons = [
+		{ label: '上下文压缩', rows: withGap.filter((row) => row.compacted) },
+		{ label: '模型/模式变更', rows: withGap.filter((row) => row.headerChanged === 'config') },
+		{ label: '工具改动', rows: withGap.filter((row) => row.headerChanged === 'tools') },
+		{ label: '模型与工具都变', rows: withGap.filter((row) => row.headerChanged === 'both') },
+		{ label: '上下文注入（system message 变了）', rows: withGap.filter((row) => !row.compacted && row.headerChanged === null && row.systemChanged) },
+		{ label: '新序列起点', rows: withGap.filter((row) => !row.compacted && row.headerChanged === null && !row.systemChanged && row.series) },
+		{ label: '缓存回收（整段未命中）', rows: miss.filter((row) => row.cacheRead === 0) },
+		{ label: '前缀改写（部分失效）', rows: miss.filter((row) => row.cacheRead > 0) },
+	].map((entry) => {
+		const counted = entry.rows.filter((row) => (row.lost ?? 0) > FLOOR && (row.lost ?? 0) / Math.max(1, row.prevT) > 0.02);
+		const tokens = counted.reduce((sum, row) => sum + row.lost, 0);
+		return { label: entry.label, count: counted.length, tokens, share: 0 };
+	});
+	const reasonTotal = reasons.reduce((sum, reason) => sum + reason.tokens, 0) || 1;
+	for (const reason of reasons) reason.share = reason.tokens / reasonTotal;
+
 	const meta = {
 		root: ROOT,
 		generatedAt: Date.now(),
 		sessions: sessionCount,
 		workspaces: workspaces.size,
-		turns: allTurns.length,
-		turnsWithoutGap: allTurns.length - withGap.length,
-		routeChanged: routeChanged.length,
-		firstCompacted: firstCompacted.length,
-		missTurns: missTurns.length,
-		missTurnRate: missTurns.length / clean.length,
-		totalFirstLost: clean.reduce((sum, row) => sum + row.firstLost, 0),
-		medianFirstLost: sorted[Math.floor(sorted.length / 2)] ?? 0,
-		shortGapMissRate: (() => {
-			const short = clean.filter((row) => row.gapMs / 60000 < 15);
-			return short.length === 0 ? 0 : short.filter((row) => row.firstLost > FLOOR).length / short.length;
-		})(),
-		eventCount: events.length,
-		firstStepTokenShare: totalEventTokens === 0 ? 0 : firstStepTokens / totalEventTokens,
+		steps: allRows.length,
+		turns: new Set(allRows.map((row) => row.session + ':' + row.turn)).size,
+		missSteps: miss.length,
+		missRate: miss.length / clean.length,
+		totalLost,
+		medianLost: sorted[Math.floor(sorted.length / 2)] ?? 0,
+		shortGapMissRate,
+		longGapMissRate,
+		excludedCompacted: excludedCompacted.length,
+		excludedHeader: excludedHeader.length,
+		excludedSystem: excludedSystem.length,
+		excludedSeries: excludedSeries.length,
+		shortGapText: shortGapMissRate === 0
+			? '1 分钟以内的步几乎不失效（' + clean.filter((row) => row.gapMs < 60000).length + ' 步里 0 步超过阈值），几秒到几十秒的连续请求缓存都还在'
+			: '1 分钟以内只有 ' + fmtPct(shortGapMissRate) + ' 的步真正失效（' + clean.filter((row) => row.gapMs < 60000 && row.isMiss).length + '/' + clean.filter((row) => row.gapMs < 60000).length + '），不是时间造成的',
+		longGapText: '1 小时以上 ' + fmtPct(longGapMissRate) + ' 的步失效（' + clean.filter((row) => row.gapMs >= 3600000 && row.isMiss).length + '/' + clean.filter((row) => row.gapMs >= 3600000).length + '）',
 	};
 
 	fs.mkdirSync(OUT, { recursive: true });
-	const data = { meta, correlation, buckets, turns: clean };
-	fs.writeFileSync(path.join(OUT, 'data.json'), JSON.stringify(data, null, 2));
-	const html = renderHtml({ meta, buckets, clean, correlation });
-	fs.writeFileSync(path.join(OUT, 'report.html'), html);
+	fs.writeFileSync(path.join(OUT, 'data.json'), JSON.stringify({ meta, correlation, buckets, reasons, steps: clean }, null, 2));
+	fs.writeFileSync(path.join(OUT, 'report.html'), renderHtml({ meta, buckets, clean, correlation, reasons }));
 
 	console.log('');
-	console.log('会话 ' + meta.sessions + ' · 轮 ' + meta.turns + ' · 有效样本 ' + clean.length);
-	console.log('失效轮 ' + missTurns.length + ' (' + (meta.missTurnRate * 100).toFixed(1) + '%) · 首步累计失效 ' + fmtInt(meta.totalFirstLost) + ' tok');
+	console.log('会话 ' + meta.sessions + ' · 步 ' + meta.steps + ' · 有效 ' + clean.length + ' · 失效步 ' + miss.length + ' (' + (meta.missRate * 100).toFixed(1) + '%)');
 	console.log('r=' + correlation.pearson.toFixed(3) + ' loglog=' + correlation.logPearson.toFixed(3) + ' spearman=' + correlation.spearman.toFixed(3));
 	for (const bucket of buckets) {
-		console.log('  ' + bucket.label.padEnd(8, ' ') + ' n=' + String(bucket.n).padStart(4) + ' 失效轮=' + String(bucket.missTurns).padStart(3) + ' 比例=' + (bucket.avgMissPct * 100).toFixed(0).padStart(3) + '%' + ' 平均=' + fmtInt(bucket.avgTokens).padStart(8) + ' tok');
+		console.log('  ' + bucket.label.padEnd(8, ' ') + ' n=' + String(bucket.n).padStart(5) + ' 失效=' + String(bucket.missTurns).padStart(4) + ' 比例=' + (bucket.missRate * 100).toFixed(0).padStart(3) + '%' + ' 平均=' + fmtInt(bucket.avgTokens).padStart(8) + ' tok');
 	}
 	console.log('');
 	console.log('已写 ' + path.join(OUT, 'report.html'));

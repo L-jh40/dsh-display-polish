@@ -293,6 +293,9 @@ check('工具调用金额与明细', usageText.includes('工具调用所在步�
 check('present 按官方叫法显示为「交付文件」', usageText.includes('交付文件 ×1 → 0.0020 元'))
 check('子工具按层级显示（工具下面的 pwsh / 读取）', usageText.includes('pwsh ×3 → 0.0265 元') && usageText.includes('读取 ×1 → 0.0052 元'))
 check('每步子工具也按层级显示', usageText.includes('-pwsh ×2') && usageText.includes('-读取 ×1'))
+const subBox = slot.querySelector('[data-turn-subtools]')
+const subKids = subBox === null ? [] : [...subBox.children]
+check('子工具合计放在区块第一行（标题之后、按子工具之前）', subBox !== null && subKids[0].textContent === '子工具调用（分摊）' && subKids[1].classList.contains('SSPv_subTotalLine') && subKids[1].textContent.startsWith('合计 4 次 → 0.0317 元') && subKids[2].textContent === '按子工具')
 /* ---- 1.1 按步：英文括号/冒号，单工具跟随步头，多工具各占一行并对齐 ---- */
 check('步头格式：第1步 (0.0156 元，0.00%):运行代码 ×1', usageText.includes('第1步 (0.0156 元，0.00%):运行代码 ×1'))
 const head5 = slot.querySelector('[data-turn-steps] [data-step="5"]')
@@ -321,8 +324,9 @@ const hot3 = slot.querySelector('[data-turn-steps] [data-step="3"] .SSPv_stepHit
 const hot4 = slot.querySelector('[data-turn-steps] [data-step="4"] .SSPv_stepHitHot')
 const hot1 = slot.querySelector('[data-turn-steps] [data-step="1"] .SSPv_stepHitHot')
 check('缓存未命中步 / 压缩步的命中率加粗加深（89.25% / 10.00%），普通步不变', hot3?.textContent === '89.25%' && hot4?.textContent === '10.00%' && hot1 === null)
-check('压缩标记字号更小、更淡', cssText.includes('.SSPv_stepTag{color:var(--dsw-alias-label-tertiary);opacity:.72;font-size:10px'))
-check('缓存失效下限：超过 192 tok 才列事件（正常步最多 3 块未命中）', cssText.includes('const MIN_LOSS_TOKENS = 192') && cssText.includes('if (lost > MIN_LOSS_TOKENS)'))
+check('压缩标记加粗加深（不再是又小又淡）', cssText.includes('.SSPv_stepTag{color:var(--dsw-alias-label-primary);font-size:10px;font-weight:600'))
+check('缓存失效下限：去掉 64 取整后，正常步最多 3 块+尾差=255，超过 255 才列事件', cssText.includes('const MIN_LOSS_TOKENS = 255') && cssText.includes('if (lost > MIN_LOSS_TOKENS)'))
+check('失效 tok 不再做 64 取整（T − 缓存读）', cssText.includes('Math.min(prevT, prompt) - reading.cacheRead') && !cssText.includes('CACHE_BLOCK_TOKENS'))
 /* ---- 原始数据：整理过的按步 token 桶（不是 JSON / 代码块） ---- */
 const rawToggle = usageBox.querySelector('[data-raw-toggle]')
 check('弹层底部有「原始数据」按钮', rawToggle !== null && rawToggle.textContent.includes('原始数据'))
@@ -330,6 +334,7 @@ await click(rawToggle)
 const rawBlock = usageBox.querySelector('[data-turn-raw]')
 check('原始数据是整理过的按步令牌清单，不是 JSON', rawBlock !== null && !rawBlock.textContent.includes('uncachedInputTokens') && rawBlock.textContent.includes('未缓存 5,424 · 缓存读 0 · 缓存写 0 · 输出 120'))
 check('原始数据每步一行，含没有工具调用的纯思考步', rawBlock !== null && rawBlock.textContent.includes('未缓存 300 · 缓存读 9,000 · 缓存写 0 · 输出 80') && rawBlock.textContent.includes('未缓存 1,000 · 缓存读 8,300 · 缓存写 0 · 输出 120'))
+check('原始数据给出每一步的失效 tok（取值去掉 64 取整：第3步 1,000 / 第4步 1,800）', rawBlock !== null && rawBlock.textContent.includes('输出 120 · 失效 1,000 tok') && rawBlock.textContent.includes('输出 40 · 失效 1,800 tok') && rawBlock.textContent.includes('输出 120 · 失效 -'))
 check('原始数据的步号与面板行共用同一列（第1步…第5步）', rawBlock !== null && ['第1步', '第2步', '第3步', '第4步', '第5步'].every((k) => rawBlock.textContent.includes(k)))
 check('面板里每一步的 DOM 也带 data-step（可在 devtools 里定位）', slot.querySelector('[data-turn-steps] [data-step="1"]') !== null)
 await click(usageBox.querySelector('[data-raw-toggle]'))
@@ -387,6 +392,55 @@ check('首 token / TPS 来自主机端（不受加载窗口限制）', timeText.
   const badText = badHost.textContent ?? ''
   check('投影不一致（cacheRead > prompt）时命中率夹到 100%，不会死循环', badText.includes('100%') && !badText.includes('100.00%'))
 }
+
+/*
+ * 主机端请求头哈希（stepsDetail[].header = { config, tools }）：
+ * config 变 → 模型/模式变更；tools 变 → 工具改动。拿不到 header 时保持老启发式。
+ */
+const headerCase = async (label, prevHeader, curHeader, expected) => {
+  const body = {
+    ok: true,
+    totals: {},
+    turns: [
+      { turn: 1, cost: 0.01, messageIds: ['msg-hdr-prev'], stepsDetail: [{ step: 1, tools: [], cost: 0.01, uncachedInputTokens: 100000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 100, header: prevHeader }] },
+      { turn: 2, cost: 0.02, messageIds: ['msg-hdr-' + label], stepsDetail: [{ step: 1, tools: [], cost: 0.02, uncachedInputTokens: 100000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 100, header: curHeader }] },
+    ],
+    modelNames: {},
+    providerNames: {},
+  }
+  const previousFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (String(url).startsWith('/api/balance/turns')) return { ok: true, json: async () => body }
+    return previousFetch(url)
+  }
+  const host = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(host)
+  const node = {
+    kind: 'turn-tail',
+    key: 'node-hdr-' + label,
+    location: { kind: 'turn', turn: { turn: 2, start: { time: 0 }, end: { time: 1 } } },
+    data: {
+      closing: { finalNode: { messageId: 'msg-hdr-' + label } },
+      tokenUsage: { uncachedInputTokens: 100000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 100 },
+    },
+  }
+  const root = createRoot(host)
+  await act(async () => {
+    root.render(React.createElement(turnComp, {
+      t, messageId: 'msg-hdr-' + label, sessionId: 'session-hdr-' + label,
+      useChat: (selector) => selector({ nodes: { values: () => [node] } }),
+    }))
+  })
+  await flush()
+  await click(host.querySelector('button.SSPv_trigger'))
+  await flush()
+  const text = host.textContent ?? ''
+  check('请求头哈希判定 ' + label + '：' + expected, text.includes(expected))
+  globalThis.fetch = previousFetch
+}
+await headerCase('model', { config: 'c0', tools: 't0' }, { config: 'c1', tools: 't0' }, '模型/模式变更')
+await headerCase('tools', { config: 'c0', tools: 't0' }, { config: 'c0', tools: 't1' }, '工具改动')
+await headerCase('context', { config: 'c0', tools: 't0', system: 's0' }, { config: 'c0', tools: 't0', system: 's1' }, '上下文注入')
 
 // ---------- CSS 覆盖选择器 ----------
 const fixture = dom.window.document.createElement('div')
